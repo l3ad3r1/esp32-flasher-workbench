@@ -32,6 +32,7 @@ class UsbSerialBridge(
     private val onLog: (level: Int, message: String) -> Unit,
 ) : Closeable {
 
+    private val deviceId = driver.device.deviceId
     private val vendorId = driver.device.vendorId
     private val productId = driver.device.productId
     private var port: UsbSerialPort
@@ -196,7 +197,7 @@ class UsbSerialBridge(
         while (SystemClock.uptimeMillis() < deadline) {
             SystemClock.sleep(50)
             val driver = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
-                .firstOrNull { it.device.vendorId == vendorId && it.device.productId == productId }
+                .singleOrNull { it.device.deviceId == deviceId && it.device.vendorId == vendorId && it.device.productId == productId }
             if (driver != null && usbManager.hasPermission(driver.device)) {
                 try {
                     port = open(driver)

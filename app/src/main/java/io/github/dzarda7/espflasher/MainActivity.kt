@@ -214,7 +214,7 @@ private fun DeviceList(state: UiState, vm: FlasherViewModel) {
                 Column(Modifier.weight(1f)) {
                     Text(d.productName ?: driver.javaClass.simpleName, style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "${adapterKind(d.vendorId)} · %04X:%04X".format(d.vendorId, d.productId),
+                        "${adapterKind(d.vendorId)} · USB #${d.deviceId} · %04X:%04X".format(d.vendorId, d.productId),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -359,7 +359,7 @@ private fun ColumnScope.DevicePage(state: UiState, vm: FlasherViewModel) {
         AlertDialog(
             onDismissRequest = { confirmErase = false },
             title = { Text("Erase flash?") },
-            text = { Text("This erases the entire flash of the ${info.chip}, including the bootloader and all data.") },
+            text = { Text("A verified backup is required first. Erase ${info.chip} (${info.mac}), including its bootloader and all data?") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmErase = false

@@ -15,10 +15,30 @@ data class LayoutRequirement(val fingerprint: String, val flashBytes: Int, val o
 class FirmwareLibrary(private val context: Context) {
     private val dir = File(context.filesDir, "firmware-library").apply { mkdirs() }
     private val layouts = File(dir, "layouts").apply { mkdirs() }
-    val backups = File(context.filesDir, "flash-backups").apply { mkdirs() }
+    val backups = File(context.noBackupFilesDir, "flash-backups").apply { mkdirs() }
+
+    // Both paths are excluded from backup. Never discard an unverified legacy copy.
+    @Synchronized fun backupFiles(): List<File> {
+        val old = File(context.filesDir, "flash-backups")
+        old.listFiles().orEmpty().filter { it.extension == "bin" }.forEach { bin ->
+            val sum = File(bin.path + ".sha256")
+            val dest = File(backups, bin.name)
+            if (sum.isFile && !dest.exists()) runCatching {
+                val hash = sum.readText().trim()
+                val data = bin.readBytes()
+                require(sha256(data) == hash)
+                writeAtomic(dest, data)
+                require(sha256(dest.readBytes()) == hash)
+                writeAtomic(File(dest.path + ".sha256"), hash.toByteArray())
+                if (bin.delete()) sum.delete()
+            }
+        }
+        return listOf(backups, old).flatMap { it.listFiles().orEmpty().toList() }
+            .filter { it.extension == "bin" && File(it.path + ".sha256").isFile }
+            .sortedByDescending { it.lastModified() }
+    }
 
     fun list(): List<FirmwareEntry> {
-        seed("c3-diagnostic.bin", "C3 Super Mini serial diagnostic")
         return dir.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { f ->
             runCatching {
                 val json = JSONObject(f.readText())
@@ -27,12 +47,6 @@ class FirmwareLibrary(private val context: Context) {
                 FirmwareEntry(id, json.getString("name"), json.getString("chip"), json.getInt("size"))
             }.getOrNull()
         }.filter { it.chip in setOf("ESP32-C3", "ESP32-S3") && it.id !in retiredCatalogIds }.sortedBy { it.name }
-    }
-
-    private fun seed(asset: String, name: String) {
-        runCatching {
-            context.assets.open("library/$asset").use { save(it.readBytes(), name) }
-        }
     }
 
     fun import(uri: Uri, name: String): FirmwareEntry {
@@ -58,10 +72,16 @@ class FirmwareLibrary(private val context: Context) {
     fun addCommunity(item: CommunityItem, bytes: ByteArray): FirmwareEntry {
         require(sha256(bytes) == item.imageHash && imageChip(bytes) == item.chip)
         val layout = parseLayout(item.layout, item.imageHash)
+        checkCommunity(context, item.imageHash, item.layout)
+        val previous = File(layouts, item.imageHash + ".json")
+        require(!previous.isFile || parseLayout(JSONObject(previous.readText()), item.imageHash) == layout) {
+            "Catalog conflicts with saved layout"
+        }
         val builtIn = catalogLayouts[item.imageHash]
-        require(item.imageHash !in retiredCatalogIds && !isDiagnostic(item.imageHash) && (builtIn == null || builtIn == layout)) {
+        require(item.imageHash !in retiredCatalogIds && (builtIn == null || builtIn == layout)) {
             "Catalog layout conflicts with a built-in image"
         }
+        writeAtomic(File(layouts, item.imageHash + ".community"), item.layout.toString().toByteArray())
         val entry = addVerified(bytes, "${item.name} ${item.version}", item.imageHash)
         if (builtIn == null) writeAtomic(File(layouts, "${entry.id}.json"), item.layout.toString().toByteArray())
         return entry
@@ -71,6 +91,7 @@ class FirmwareLibrary(private val context: Context) {
         val chip = imageChip(bytes)
         require(chip in setOf("ESP32-C3", "ESP32-S3")) { "This library accepts C3 and S3 images only" }
         val id = sha256(bytes)
+        require(id !in retiredCatalogIds) { "Retired firmware" }
         val entry = FirmwareEntry(id, name.take(120), chip, bytes.size)
         writeAtomic(File(dir, "$id.bin"), bytes)
         writeAtomic(File(dir, "$id.json"), JSONObject().put("id", id).put("name", entry.name)
@@ -78,8 +99,15 @@ class FirmwareLibrary(private val context: Context) {
         return entry
     }
 
-    fun read(entry: FirmwareEntry): ByteArray {
+    fun checkAllowed(entry: FirmwareEntry) {
         require(entry.id.matches(Regex("[0-9a-f]{64}")))
+        require(entry.id !in retiredCatalogIds) { "Retired firmware" }
+        val community = File(layouts, entry.id + ".community")
+        checkCommunity(context, entry.id, if (community.isFile) JSONObject(community.readText()) else null)
+    }
+
+    fun read(entry: FirmwareEntry): ByteArray {
+        checkAllowed(entry)
         val bytes = File(dir, "${entry.id}.bin").readBytes()
         require(bytes.size == entry.size && sha256(bytes) == entry.id && imageChip(bytes) == entry.chip) {
             "Library image failed integrity check"
@@ -96,7 +124,7 @@ class FirmwareLibrary(private val context: Context) {
     }
 
     fun importLayout(uri: Uri, entry: FirmwareEntry): LayoutRequirement {
-        require(entry.id !in catalogLayouts && !isDiagnostic(entry.id)) { "Built-in layout cannot be overridden" }
+        require(!File(layouts, entry.id + ".community").exists() && entry.id !in catalogLayouts) { "Built-in layout cannot be overridden" }
         val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
             val buffer = java.io.ByteArrayOutputStream()
             val chunk = ByteArray(1024)
@@ -115,6 +143,8 @@ class FirmwareLibrary(private val context: Context) {
 
     companion object {
         private val retiredCatalogIds = setOf(
+            "90841cd9f7686e9342b469e9a4dca38858aec1f37a0c46d70987e660b64906d1",
+            "dd3fb6c4b3c499cf98f728282cd85ef5cc2252fae5ea5a891b3b70676160f907",
             "40e2d44674b2d49724090ee1804ed54014bf077a14c131925457fc58c1c0e6ea",
             "58960172b3fbb16106a90250d0cc4a7f4735a9a083f751a64bc2019ddb5a254c",
             "7f948d12c4c80d2d565fdfc3b0d4cfc41108a4998db0c99361f0366c202d681f"
@@ -126,10 +156,6 @@ class FirmwareLibrary(private val context: Context) {
                 LayoutRequirement("78430ced1a1f15564ab7aef456e49880be46384dd67374561017ea7990159447", 0x400000, setOf(0x10000, 0x1f0000)),
             "b55f09b1f9bb28094650f1583d1ff7b345ffa7d7310949e8f2ebc354e2265faf" to
                 LayoutRequirement("0620304585f1dcc8caedb5d3cbbc1646a5552105edd3a09a9782fd9ac13a5df0", 0x400000, setOf(0x10000, 0x150000)),
-        )
-
-        fun isDiagnostic(id: String) = id in setOf(
-            "90841cd9f7686e9342b469e9a4dca38858aec1f37a0c46d70987e660b64906d1"
         )
 
         fun parseLayout(json: JSONObject, imageId: String): LayoutRequirement {
@@ -147,6 +173,7 @@ class FirmwareLibrary(private val context: Context) {
                 require(offset in 0x10000L until size.toLong() && offset % 0x10000 == 0L) { "Invalid app offset" }
                 offset.toInt()
             }.toSet()
+            require(offsets.size == array.length()) { "Duplicate app offset" }
             return LayoutRequirement(fingerprint, size, offsets)
         }
 
@@ -266,8 +293,9 @@ class FirmwareLibrary(private val context: Context) {
             var terminated = false
             for (i in 0 until 0xC00 step 32) {
                 val magic = (table[i].toInt() and 255) or ((table[i + 1].toInt() and 255) shl 8)
-                if (magic == 0xFFFF) { terminated = true; break }
+                require(magic != 0xFFFF) { "Partition checksum required" }
                 if (magic == 0xEBEB) {
+                    require((i + 2 until i + 16).all { table[it].toInt() == -1 }) { "Invalid checksum marker" }
                     val md5 = MessageDigest.getInstance("MD5").digest(table.copyOfRange(0, i))
                     require(md5.contentEquals(table.copyOfRange(i + 16, i + 32))) { "Partition table checksum failed" }
                     terminated = true
@@ -280,11 +308,12 @@ class FirmwareLibrary(private val context: Context) {
                 val size = u32(i + 8)
                 require(offset >= 0x9000 && size > 0 && offset.toLong() + size <= flashSize &&
                     offset % 4096 == 0 && size % 4096 == 0) { "Invalid partition range" }
-                require(ranges.none { (start, end) -> offset < end && offset + size > start }) {
+                require(offset >= (ranges.lastOrNull()?.second ?: 0x9000)) {
                     "Overlapping partitions"
                 }
                 ranges.add(offset to offset + size)
-                if (type == 0 && (subtype == 0 || subtype in 0x10..0x1F)) {
+                if (type == 0) {
+                    require(subtype == 0 || subtype in 0x10..0x1F) { "Unsupported app partition" }
                     require(offset % 0x10000 == 0) { "Invalid app alignment" }
                     val label = table.copyOfRange(i + 12, i + 28).takeWhile { it != 0.toByte() }.toByteArray()
                         .toString(Charsets.US_ASCII)

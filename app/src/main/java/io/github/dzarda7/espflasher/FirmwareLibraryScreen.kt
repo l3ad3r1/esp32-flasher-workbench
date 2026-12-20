@@ -124,34 +124,45 @@ fun FirmwareLibraryScreen(vm: FlasherViewModel) {
         val image = selected
         val target = slot
         val layout = remember(image, layoutVersion) { image?.let { runCatching { library.layout(it) }.getOrNull() } }
-        val diagnostic = image != null && FirmwareLibrary.isDiagnostic(image.id)
         if (image != null) {
             if (layout != null) {
                 Text("Required layout · ${layout.flashBytes / 1024 / 1024} MB · " +
                     layout.offsets.sorted().joinToString { "0x%X".format(it) })
-            } else if (diagnostic) {
-                Text("Bundled diagnostic · any validated app partition with sufficient space")
             } else {
                 Text("A firmware-author layout manifest is required before writing.")
             }
-            if (layout == null && !diagnostic) OutlinedButton(
+            if (layout == null) OutlinedButton(
                 onClick = { layoutPicker.launch(arrayOf("application/json", "*/*")) }, enabled = !state.busy
             ) { Text("Import layout manifest") }
         }
         Button(onClick = { confirm = true }, enabled = !state.busy && image != null && target != null &&
             info?.chip == image.chip && state.appSlots.contains(target) && image.size <= target.size &&
-            (diagnostic || (layout != null && target.offset in layout.offsets && info.flashSize == layout.flashBytes)),
+            (layout != null && target.offset in layout.offsets && info.flashSize == layout.flashBytes),
             modifier = Modifier.fillMaxWidth()) { Text("Back up, write & verify") }
         if (state.busy) LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
         if (state.status.isNotEmpty()) Text(state.status)
         if (message.isNotEmpty()) Text(message)
-        val backups = remember(state.status, state.busy, message) {
-            library.backups.listFiles { f -> f.extension == "bin" && File(f.path + ".sha256").isFile }
-                .orEmpty().sortedByDescending { it.lastModified() }
+        val backups by produceState(emptyList<File>(), state.status, state.busy, message) {
+            if (!state.busy) value = withContext(Dispatchers.IO) { library.backupFiles() }
+        }
+        var deleting by remember { mutableStateOf<File?>(null) }
+        deleting?.let { file ->
+            AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete local backup?") },
+                text = { Text(file.name + " may be your only recovery copy.") },
+                confirmButton = { TextButton(enabled = !state.busy, onClick = {
+                    message = if (file.delete()) {
+                        File(file.path + ".sha256").delete()
+                        "Deleted "+file.name
+                    } else "Could not delete backup"
+                    deleting = null
+                }) { Text("Delete") } },
+                dismissButton = { TextButton(onClick = { deleting = null }) { Text("Keep") } })
         }
         if (backups.isNotEmpty()) {
             Text("Full-flash backups", style = MaterialTheme.typography.titleMedium)
+            Text("Exports may contain Wi-Fi passwords and private data. Choose secure storage.")
             backups.forEach { file ->
+                TextButton(enabled = !state.busy, onClick = { deleting = file }) { Text("Delete "+file.name) }
                 OutlinedButton(onClick = { exportFile = file; export.launch(file.name) }, enabled = !state.busy) {
                     Text("Export ${file.name}")
                 }
@@ -204,7 +215,7 @@ fun FirmwareLibraryScreen(vm: FlasherViewModel) {
         }
         }
         if (sourceFilter != "Downloadable") {
-            CommunityPanel { item, data ->
+            CommunityPanel(query, chipFilter, favorites, favoritesOnly, ::toggleFavorite) { item, data ->
                 val entry = withContext(Dispatchers.IO) { library.addCommunity(item, data) }
                 entries = withContext(Dispatchers.IO) { library.list() }
                 selected = entry
@@ -215,7 +226,7 @@ fun FirmwareLibraryScreen(vm: FlasherViewModel) {
     if (confirm && selected != null && slot != null) AlertDialog(
         onDismissRequest = { confirm = false },
         title = { Text("Write selected app partition?") },
-        text = { Text("A full flash backup will be saved on the phone first. Writing overwrites ${slot!!.label}. Boot selection will remain unchanged.") },
+        text = { Text("Board ${state.chipInfo?.mac}. A full backup will be saved and checked first. Writing overwrites ${slot!!.label}. Boot selection will remain unchanged.") },
         confirmButton = { TextButton(onClick = {
             val image = selected
             val target = slot

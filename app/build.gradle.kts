@@ -4,7 +4,7 @@ plugins {
 }
 
 // Bumped by commitizen (`cz bump`), see .cz.toml.
-val appVersion = "0.1.0"
+val appVersion = "0.2.0"
 
 val flasherDir = rootProject.file(providers.gradleProperty("espSerialFlasherDir").get())
 val flasherVersion = flasherDir.resolve("idf_component.yml").readLines()
@@ -54,7 +54,14 @@ android {
     }
 
     buildTypes {
+        create("deviceTest") {
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            versionNameSuffix = "-device"
+        }
         release {
+            applicationIdSuffix = ".workbench"
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
         }

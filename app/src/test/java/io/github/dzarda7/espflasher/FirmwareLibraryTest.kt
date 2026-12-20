@@ -2,7 +2,6 @@ package io.github.dzarda7.espflasher
 
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 import java.security.MessageDigest
 
 class FirmwareLibraryTest {
@@ -17,13 +16,29 @@ class FirmwareLibraryTest {
         }
     }
 
-    @Test fun bundledImagesMatchTheirTargets() {
-        val dir = File("src/main/assets/library")
-        assertEquals("ESP32-C3", FirmwareLibrary.imageChip(File(dir, "c3-diagnostic.bin").readBytes()))
+    // A synthetic one-segment fixture keeps machine paths and executable firmware out of tests.
+    private fun image(): ByteArray {
+        val bytes = ByteArray(144)
+        bytes[0] = 0xe9.toByte()
+        bytes[1] = 1
+        bytes[12] = 5
+        bytes[28] = 96
+        byteArrayOf(0x32, 0x54, 0xcd.toByte(), 0xab.toByte()).copyInto(bytes, 32)
+        bytes[143] = (32 until 128).fold(0xef) { acc, i -> acc xor bytes[i].toInt() }.toByte()
+        return bytes
+    }
+
+    @Test fun onlyCompleteApplicationImagesAccepted() {
+        val valid = image()
+        assertEquals("ESP32-C3", FirmwareLibrary.imageChip(valid))
+        for (changed in listOf(valid + 0.toByte(), valid.copyOf(128), image().apply { this[23] = 2 },
+            image().apply { this[32] = 0 })) {
+            assertTrue(runCatching { FirmwareLibrary.imageChip(changed) }.isFailure)
+        }
     }
 
     @Test fun corruptedImageIsRejected() {
-        val image = File("src/main/assets/library/c3-diagnostic.bin").readBytes()
+        val image = image()
         image[100] = (image[100].toInt() xor 1).toByte()
         assertTrue(runCatching { FirmwareLibrary.imageChip(image) }.isFailure)
     }
@@ -61,7 +76,7 @@ class FirmwareLibraryTest {
     }
 
     @Test fun factoryExtractionKeepsOnlyTheApp() {
-        val image = File("src/main/assets/library/c3-diagnostic.bin").readBytes()
+        val image = image()
         val factory = ByteArray(0x10000) + image + ByteArray(64)
         assertArrayEquals(image, FirmwareLibrary.extractAppImage(factory, 0x10000))
         assertTrue(runCatching { FirmwareLibrary.extractAppImage(factory, 0) }.isFailure)

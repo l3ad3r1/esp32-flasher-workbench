@@ -1,175 +1,198 @@
 #include <WiFi.h>
-#include <WebServer.h>
-#include <Update.h>
-#include <esp_ota_ops.h>
-#include <esp_flash.h>
 #include <esp_chip_info.h>
+#include <esp_flash.h>
+#include <esp_https_server.h>
+#include <esp_ota_ops.h>
 #include <mbedtls/md.h>
+#include <mbedtls/sha256.h>
+#include "private_config.h"  // Run configure.py once per board.
 
-// Replace both values with unique secrets before uploading over USB.
-const char *AP_PASSWORD = "CHANGE_AP_PASSWORD";
-const char *OTA_TOKEN = "CHANGE_OTA_TOKEN";
-const char *AP_NAME = "C3-OTA";
+#ifndef CONFIG_IDF_TARGET_ESP32C3
+#error Select ESP32-C3 for this receiver.
+#endif
 
-WebServer server(80);
-mbedtls_md_context_t digest;
-bool started = false;
-bool ready = false;
-bool authorized = false;
-size_t expectedSize = 0;
-size_t received = 0;
-String expectedHash;
-String failure;
+static_assert(sizeof(AP_PASSWORD) >= 9 && sizeof(AP_PASSWORD) <= 64);
+static_assert(sizeof(OTA_TOKEN) >= 17 && sizeof(OTA_TOKEN) <= 65);
+constexpr size_t FLASH_BYTES = 4 * 1024 * 1024;
+// Handlers run serially on the HTTPS server task. Keep large buffers off its stack.
+static uint8_t buffer[4096];
 
-// This example supports the standard partition table offset only.
-bool partitionFingerprint(String &result) {
-  uint8_t table[0xC00];
-  if (esp_flash_read(nullptr, table, 0x8000, sizeof(table)) != ESP_OK) return false;
+static void hexDigest(const uint8_t *hash, char *hex) {
+  for (size_t i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", hash[i]);
+}
+
+static bool partitionFingerprint(char *hex) {
+  if (esp_flash_read(nullptr, buffer, 0x8000, sizeof(buffer)) != ESP_OK) return false;
   size_t n = 0;
-  while (n + 32 <= sizeof(table) && table[n] == 0xAA && table[n + 1] == 0x50) n += 32;
-  if (!n || n + 32 > sizeof(table) || table[n] != 0xEB || table[n + 1] != 0xEB) return false;
-  const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  while (n < 3072 && buffer[n] == 0xAA && buffer[n + 1] == 0x50) n += 32;
+  if (!n || n >= 3072 || buffer[n] != 0xEB || buffer[n + 1] != 0xEB) return false;
+  for (size_t i = n + 2; i < n + 16; ++i) if (buffer[i] != 0xFF) return false;
+  for (size_t i = n + 32; i < sizeof(buffer); ++i) if (buffer[i] != 0xFF) return false;
+  const auto *md5 = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
   uint8_t hash[32];
-  if (!md || mbedtls_md(md, table, n, hash) != 0) return false;
-  char hex[65];
-  for (size_t i = 0; i < sizeof(hash); ++i) snprintf(hex + i * 2, 3, "%02x", hash[i]);
-  result = String(hex);
+  if (!md5 || mbedtls_md(md5, buffer, n, hash) != 0 || memcmp(hash, buffer + n + 16, 16)) return false;
+  if (mbedtls_sha256(buffer, n, hash, 0) != 0) return false;
+  hexDigest(hash, hex);
   return true;
 }
 
-bool equalSecret(const String &a, const String &b) {
-  if (a.length() != b.length()) return false;
-  unsigned char diff = 0;
-  for (size_t i = 0; i < a.length(); ++i) diff |= a[i] ^ b[i];
+static const esp_partition_t *nextSlot(char *fingerprint) {
+  const auto *slot = esp_ota_get_next_update_partition(nullptr);
+  uint32_t size = 0;
+  if (!slot || slot == esp_ota_get_running_partition() ||
+      esp_flash_get_size(nullptr, &size) != ESP_OK || size != FLASH_BYTES ||
+      slot->size != 0x1D0000 || (slot->address != 0x10000 && slot->address != 0x1E0000) ||
+      !partitionFingerprint(fingerprint)) return nullptr;
+  return slot;
+}
+
+static bool authenticated(httpd_req_t *req) {
+  constexpr size_t length = 7 + sizeof(OTA_TOKEN) - 1;
+  char value[length + 1];
+  if (httpd_req_get_hdr_value_len(req, "Authorization") != length ||
+      httpd_req_get_hdr_value_str(req, "Authorization", value, sizeof(value)) != ESP_OK ||
+      memcmp(value, "Bearer ", 7)) return false;
+  volatile uint8_t diff = 0;
+  for (size_t i = 0; i < sizeof(OTA_TOKEN) - 1; ++i) diff = diff | (value[7 + i] ^ OTA_TOKEN[i]);
   return diff == 0;
 }
 
-bool authenticated() {
-  return equalSecret(server.header("Authorization"), String("Bearer ") + OTA_TOKEN);
+static bool headerEquals(httpd_req_t *req, const char *name, const char *expected) {
+  char value[65];
+  return httpd_req_get_hdr_value_str(req, name, value, sizeof(value)) == ESP_OK &&
+         strcmp(value, expected) == 0;
 }
 
-void abortUpdate() {
-  if (started) Update.abort();
-  started = false;
-  mbedtls_md_free(&digest);
-  mbedtls_md_init(&digest);
+static esp_err_t reject(httpd_req_t *req, const char *status) {
+  httpd_resp_set_status(req, status);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_sendstr(req, "{\"ok\":false}");
+  return ESP_FAIL;  // Discard any unread request body before accepting another request.
 }
 
-void receiveFirmware() {
-  HTTPUpload &upload = server.upload();
-  if (upload.status == UPLOAD_FILE_START) {
-    abortUpdate();
-    ready = false;
-    received = 0;
-    failure = "";
-    authorized = authenticated();
-    if (!authorized) { failure = "Unauthorized"; return; }
-    String sizeText = server.header("X-Image-Size");
-    expectedHash = server.header("X-SHA256");
-    expectedHash.toLowerCase();
-    const esp_partition_t *slot = esp_ota_get_next_update_partition(nullptr);
-    String fingerprint;
-    if (!slot || !partitionFingerprint(fingerprint) ||
-        server.header("X-Partition-SHA256") != fingerprint ||
-        strtoul(server.header("X-Slot-Offset").c_str(), nullptr, 10) != slot->address) {
-      failure = "Partition layout changed"; return;
-    }
-    if (!slot || sizeText.length() == 0 || expectedHash.length() != 64) {
-      failure = "Missing OTA slot or metadata"; return;
-    }
-    for (size_t i = 0; i < sizeText.length(); ++i) {
-      if (!isDigit(sizeText[i])) { failure = "Invalid size"; return; }
-    }
-    unsigned long size = strtoul(sizeText.c_str(), nullptr, 10);
-    if (size < 24 || size > slot->size) { failure = "Invalid image size"; return; }
-    expectedSize = size;
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!md || mbedtls_md_setup(&digest, md, 0) != 0 ||
-        mbedtls_md_starts(&digest) != 0 || !Update.begin(expectedSize, U_FLASH)) {
-      failure = "Cannot start update"; abortUpdate(); return;
-    }
-    started = true;
-  } else if (upload.status == UPLOAD_FILE_WRITE && started) {
-    if (received == 0 && (upload.currentSize < 24 || upload.buf[0] != 0xE9 ||
-        upload.buf[12] != 5 || upload.buf[13] != 0)) {
-      failure = "Expected ESP32-C3 app image"; abortUpdate(); return;
-    }
-    if (upload.currentSize > expectedSize - received ||
-        mbedtls_md_update(&digest, upload.buf, upload.currentSize) != 0 ||
-        Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-      failure = "Write failed"; abortUpdate(); return;
-    }
-    received += upload.currentSize;
-  } else if (upload.status == UPLOAD_FILE_END && started) {
-    unsigned char hash[32];
-    char hex[65];
-    if (received != expectedSize || mbedtls_md_finish(&digest, hash) != 0) {
-      failure = "Incomplete image"; abortUpdate(); return;
-    }
-    for (size_t i = 0; i < sizeof(hash); ++i) snprintf(hex + i * 2, 3, "%02x", hash[i]);
-    if (!equalSecret(String(hex), expectedHash)) {
-      failure = "SHA-256 mismatch"; abortUpdate(); return;
-    }
-    ready = Update.end();
-    started = false;
-    mbedtls_md_free(&digest);
-    mbedtls_md_init(&digest);
-    if (!ready) failure = "Image validation failed";
-  } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    abortUpdate();
-    ready = false;
+static esp_err_t otaStatus(httpd_req_t *req) {
+  if (!authenticated(req)) return reject(req, "401 Unauthorized");
+  char fingerprint[65];
+  const auto *slot = nextSlot(fingerprint);
+  if (!slot) return reject(req, "503 Service Unavailable");
+  esp_chip_info_t chip;
+  esp_chip_info(&chip);
+  String body = String("{\"protocol\":\"esp-c3-ota-v2\",\"chip\":\"ESP32-C3\",\"slot_size\":") +
+    String(slot->size) + ",\"slot_offset\":" + String(slot->address) +
+    ",\"flash_bytes\":" + String(FLASH_BYTES) + ",\"chip_revision\":" + String(chip.revision) +
+    ",\"partition_entries_sha256\":\"" + fingerprint + "\"}";
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(req, body.c_str());
+}
+
+static bool receiveBytes(httpd_req_t *req, size_t count) {
+  size_t pos = 0;
+  while (pos < count) {
+    int n = httpd_req_recv(req, reinterpret_cast<char *>(buffer + pos), count - pos);
+    if (n <= 0) return false;
+    pos += n;
   }
+  return true;
+}
+
+static bool validHeader() {
+  esp_chip_info_t chip;
+  esp_chip_info(&chip);
+  const uint16_t minRev = buffer[15] | (buffer[16] << 8);
+  const uint16_t maxRev = buffer[17] | (buffer[18] << 8);
+  return buffer[0] == 0xE9 && buffer[1] >= 1 && buffer[1] <= 16 && (buffer[3] >> 4) <= 2 &&
+         buffer[12] == 5 && !buffer[13] && buffer[23] <= 1 &&
+         !memcmp(buffer + 32, "\x32\x54\xCD\xAB", 4) &&
+         chip.revision >= minRev && (!maxRev || chip.revision <= maxRev);
+}
+
+// Hash exactly the bytes written, including any trailing ESP image digest.
+static bool verifyReadback(const esp_partition_t *slot, size_t size, const char *expected) {
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_init(&ctx);
+  bool ok = mbedtls_sha256_starts(&ctx, 0) == 0;
+  for (size_t pos = 0; ok && pos < size; pos += sizeof(buffer)) {
+    const size_t n = min(sizeof(buffer), size - pos);
+    ok = esp_partition_read(slot, pos, buffer, n) == ESP_OK &&
+         mbedtls_sha256_update(&ctx, buffer, n) == 0;
+  }
+  uint8_t hash[32];
+  ok = ok && mbedtls_sha256_finish(&ctx, hash) == 0;
+  mbedtls_sha256_free(&ctx);
+  if (!ok) return false;
+  char hex[65];
+  hexDigest(hash, hex);
+  return strcmp(hex, expected) == 0;
+}
+
+static esp_err_t otaUpload(httpd_req_t *req) {
+  if (!authenticated(req)) return reject(req, "401 Unauthorized");
+  char fingerprint[65], expected[65];
+  const auto *slot = nextSlot(fingerprint);
+  if (!slot || !headerEquals(req, "X-Partition-SHA256", fingerprint) ||
+      !headerEquals(req, "X-Slot-Offset", String(slot->address).c_str()))
+    return reject(req, "409 Conflict");
+  const size_t size = req->content_len;
+  if (size < 64 || size > slot->size ||
+      !headerEquals(req, "Content-Type", "application/octet-stream") ||
+      !headerEquals(req, "X-Image-Size", String(size).c_str()) ||
+      httpd_req_get_hdr_value_str(req, "X-SHA256", expected, sizeof(expected)) != ESP_OK ||
+      strspn(expected, "0123456789abcdef") != 64) return reject(req, "400 Bad Request");
+
+  size_t count = min(sizeof(buffer), size);
+  if (!receiveBytes(req, count) || !validHeader()) return reject(req, "400 Bad Request");
+  esp_ota_handle_t handle;
+  if (esp_ota_begin(slot, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK)
+    return reject(req, "500 Internal Server Error");
+  for (size_t pos = 0; pos < size; pos += count) {
+    count = min(sizeof(buffer), size - pos);
+    if ((pos && !receiveBytes(req, count)) || esp_ota_write(handle, buffer, count) != ESP_OK) {
+      esp_ota_abort(handle);
+      return reject(req, "400 Bad Request");
+    }
+  }
+  // esp_ota_end releases the handle even on failure. Switch slots only after both checks.
+  if (esp_ota_end(handle) != ESP_OK || !verifyReadback(slot, size, expected))
+    return reject(req, "400 Bad Request");
+  if (esp_ota_set_boot_partition(slot) != ESP_OK) return reject(req, "500 Internal Server Error");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  esp_err_t result = httpd_resp_sendstr(req, "{\"ok\":true}");
+  delay(750);
+  ESP.restart();
+  return result;
 }
 
 void setup() {
   Serial.begin(115200);
-  if (String(AP_PASSWORD) == "CHANGE_AP_PASSWORD" || String(OTA_TOKEN) == "CHANGE_OTA_TOKEN" ||
-      strlen(AP_PASSWORD) < 8 || strlen(OTA_TOKEN) < 16) {
-    Serial.println("Set unique AP_PASSWORD and OTA_TOKEN before using OTA.");
-    return;
-  }
-  mbedtls_md_init(&digest);
   WiFi.mode(WIFI_AP);
-  if (!WiFi.softAP(AP_NAME, AP_PASSWORD)) {
+  if (!WiFi.softAP("C3-OTA", AP_PASSWORD)) {
     Serial.println("Cannot start access point");
     return;
   }
-  const char *headers[] = {"Authorization", "X-Image-Size", "X-SHA256", "X-Partition-SHA256", "X-Slot-Offset"};
-  server.collectHeaders(headers, 5);
-  server.on("/ota/status", HTTP_GET, []() {
-    if (!authenticated()) { server.send(401, "application/json", "{}"); return; }
-    const esp_partition_t *slot = esp_ota_get_next_update_partition(nullptr);
-    String fingerprint;
-    uint32_t flashSize = 0;
-    esp_chip_info_t chip;
-    esp_chip_info(&chip);
-    if (!slot || !partitionFingerprint(fingerprint) || esp_flash_get_size(nullptr, &flashSize) != ESP_OK) {
-      server.send(503, "application/json", "{}"); return;
-    }
-    String body = String("{\"protocol\":\"esp-c3-ota-v1\",\"chip\":\"ESP32-C3\",\"slot_size\":") +
-      String(slot->size) + ",\"slot_offset\":" + String(slot->address) +
-      ",\"flash_bytes\":" + String(flashSize) + ",\"chip_revision\":" + String(chip.revision) +
-      ",\"partition_entries_sha256\":\"" + fingerprint + "\"}";
-    server.send(200, "application/json", body);
-  });
-  server.on("/ota", HTTP_POST, []() {
-    if (!authenticated()) { server.send(401, "application/json", "{}"); return; }
-    if (!ready) {
-      server.send(400, "application/json", "{\"ok\":false}");
-      Serial.println(failure);
-      abortUpdate();
-      return;
-    }
-    server.send(200, "application/json", "{\"ok\":true}");
-    delay(750);
-    ESP.restart();
-  }, receiveFirmware);
-  server.begin();
-  Serial.print("OTA AP: ");
-  Serial.println(WiFi.softAPIP());
+  httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
+  config.httpd.stack_size = 16384;
+  config.httpd.max_open_sockets = 2;
+  config.servercert = reinterpret_cast<const uint8_t *>(TLS_CERT);
+  config.servercert_len = sizeof(TLS_CERT);
+  config.prvtkey_pem = reinterpret_cast<const uint8_t *>(TLS_KEY);
+  config.prvtkey_len = sizeof(TLS_KEY);
+  httpd_handle_t server = nullptr;
+  const httpd_uri_t status = { .uri = "/ota/status", .method = HTTP_GET, .handler = otaStatus };
+  const httpd_uri_t upload = { .uri = "/ota", .method = HTTP_POST, .handler = otaUpload };
+  if (httpd_ssl_start(&server, &config) != ESP_OK ||
+      httpd_register_uri_handler(server, &status) != ESP_OK ||
+      httpd_register_uri_handler(server, &upload) != ESP_OK) {
+    if (server) httpd_ssl_stop(server);
+    WiFi.softAPdisconnect(true);
+    Serial.println("Cannot start HTTPS receiver");
+    return;
+  }
+  Serial.println("C3-OTA ready at https://192.168.4.1");
 }
 
 void loop() {
-  server.handleClient();
-  delay(2);
+  delay(1000);
 }

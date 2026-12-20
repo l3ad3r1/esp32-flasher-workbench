@@ -33,15 +33,21 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 
 private const val MAX_IMAGE = 8 * 1024 * 1024
-private const val BOUNDARY = "EspFlasherOtaBoundary"
 
 @Composable
 fun WifiOtaScreen(onBusy: (Boolean) -> Unit) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     var host by rememberSaveable { mutableStateOf("192.168.4.1") }
+    var cert by remember { mutableStateOf<ByteArray?>(null) }
     var token by remember { mutableStateOf("") }
     var uri by rememberSaveable { mutableStateOf<String?>(null) }
     var filename by rememberSaveable { mutableStateOf("No file selected") }
@@ -49,6 +55,28 @@ fun WifiOtaScreen(onBusy: (Boolean) -> Unit) {
     var progress by remember { mutableFloatStateOf(0f) }
     var status by remember { mutableStateOf("Connect to the board's Wi-Fi network first.") }
     var confirm by remember { mutableStateOf(false) }
+    val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+    fun allowed() = android.os.Build.VERSION.SDK_INT < 37 ||
+        context.checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    var granted by remember { mutableStateOf(allowed()) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        granted = it
+        if (!it) status = "Local network access denied. Enable Nearby devices in Android settings."
+    }
+    val certPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { selected ->
+        if (selected != null) scope.launch {
+            cert = null
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val bytes = context.contentResolver.openInputStream(selected)?.use { bounded(it, 8192) }
+                        ?: error("Cannot read certificate")
+                    boardTls(bytes)
+                    bytes
+                }
+            }.onSuccess { cert = it; status = "Certificate loaded. Confirm the board before uploading." }
+                .onFailure { status = "Invalid or expired board certificate" }
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { selected ->
         if (selected != null) {
             uri = selected.toString()
@@ -63,7 +91,13 @@ fun WifiOtaScreen(onBusy: (Boolean) -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Wi-Fi OTA", style = MaterialTheme.typography.headlineSmall)
-        Text("Requires an OTA-enabled C3 firmware. Use a trusted local Wi-Fi network.")
+        Text("Use a C3 HTTPS receiver. Import its certificate from your trusted setup computer.")
+        if (!granted || !allowed()) OutlinedButton(onClick = { ask.launch(permission) }) {
+            Text("Allow local network access")
+        }
+        OutlinedButton(enabled = !busy, onClick = { certPicker.launch(arrayOf("*/*")) }) {
+            Text(if (cert == null) "Choose board certificate" else "Change board certificate")
+        }
         OutlinedTextField(host, { host = it.trim() }, label = { Text("Board IPv4 address") },
             singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(token, { token = it }, label = { Text("OTA token") }, singleLine = true,
@@ -79,17 +113,17 @@ fun WifiOtaScreen(onBusy: (Boolean) -> Unit) {
             scope.launch {
                 try {
                     val result = withContext(Dispatchers.IO) {
-                        otaRequest(context, host, token, null) { progress = it }
+                        otaRequest(context, host, cert ?: error("Load certificate"), token, null) { progress = it }
                     }
                     status = result
                 } catch (e: Exception) {
                     status = "Check failed: ${e.message}"
                 } finally { busy = false; onBusy(false) }
             }
-        }, enabled = !busy && host.isNotBlank() && token.length >= 16, modifier = Modifier.fillMaxWidth()) {
+        }, enabled = !busy && granted && allowed() && cert != null && host.isNotBlank() && token.length >= 16, modifier = Modifier.fillMaxWidth()) {
             Text("Check board")
         }
-        Button(onClick = { confirm = true }, enabled = !busy && uri != null && token.length >= 16,
+        Button(onClick = { confirm = true }, enabled = !busy && granted && allowed() && cert != null && uri != null && token.length >= 16,
             modifier = Modifier.fillMaxWidth()) { Text("Upload OTA") }
         if (busy) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
         Text(status)
@@ -110,7 +144,7 @@ fun WifiOtaScreen(onBusy: (Boolean) -> Unit) {
                     scope.launch {
                         try {
                             status = withContext(Dispatchers.IO) {
-                                otaRequest(context, host, token, Uri.parse(selected)) { progress = it }
+                                otaRequest(context, host, cert ?: error("Load certificate"), token, Uri.parse(selected)) { progress = it }
                             }
                         } catch (e: Exception) {
                             status = "Upload failed: ${e.message}. Check the board before retrying."
@@ -123,7 +157,7 @@ fun WifiOtaScreen(onBusy: (Boolean) -> Unit) {
     )
 }
 
-private fun privateAddress(host: String): Boolean {
+internal fun privateAddress(host: String): Boolean {
     val parts = host.split(".")
     if (parts.size != 4 || parts.any { it.isEmpty() || it.any { c -> c !in '0'..'9' } }) return false
     val octets = parts.map { it.toIntOrNull() ?: return false }
@@ -132,15 +166,41 @@ private fun privateAddress(host: String): Boolean {
         (octets[0] == 192 && octets[1] == 168)
 }
 
-private fun otaRequest(context: Context, host: String, token: String, uri: Uri?, progress: (Float) -> Unit): String {
+internal fun bounded(input: java.io.InputStream, limit: Int): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(1024)
+    while (true) {
+        val count = input.read(buf)
+        if (count < 0) break
+        require(out.size() + count <= limit) { "Response too large" }
+        out.write(buf, 0, count)
+    }
+    return out.toByteArray()
+}
+
+internal fun boardTls(bytes: ByteArray): javax.net.ssl.SSLSocketFactory {
+    val cert = CertificateFactory.getInstance("X.509").generateCertificate(bytes.inputStream()) as X509Certificate
+    cert.checkValidity()
+    require(cert.basicConstraints < 0) { "Choose the board leaf certificate" }
+    val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+        load(null, null)
+        setCertificateEntry("board", cert)
+    }
+    val tm = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(store) }
+    return SSLContext.getInstance("TLS").apply { init(null, tm.trustManagers, null) }.socketFactory
+}
+
+private fun otaRequest(context: Context, host: String, cert: ByteArray, token: String, uri: Uri?, progress: (Float) -> Unit): String {
     require(privateAddress(host)) { "Enter a private IPv4 address" }
     require(token.length >= 16 && token.all { it.code in 33..126 }) { "Enter a token of at least 16 ASCII characters" }
     val connectivity = context.getSystemService(ConnectivityManager::class.java)
     val wifi = connectivity.allNetworks.firstOrNull {
         connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     } ?: error("Connect the phone to Wi-Fi first")
+    val pinned = boardTls(cert)
     fun open(path: String): HttpURLConnection {
-        val connection = wifi.openConnection(URL("http://$host$path")) as HttpURLConnection
+        val connection = wifi.openConnection(URL("https://$host$path")) as HttpsURLConnection
+        connection.sslSocketFactory = pinned
         connection.instanceFollowRedirects = false
         connection.connectTimeout = 8000
         connection.readTimeout = 30000
@@ -152,9 +212,9 @@ private fun otaRequest(context: Context, host: String, token: String, uri: Uri?,
         check.requestMethod = "GET"
         val code = check.responseCode
         require(code == 200) { "Board returned HTTP $code" }
-        JSONObject(check.inputStream.bufferedReader().use { it.readText().take(4096) })
+        JSONObject(check.inputStream.use { bounded(it, 4096).decodeToString() })
     } finally { check.disconnect() }
-    require(info.optString("protocol") == "esp-c3-ota-v1" && info.optString("chip") == "ESP32-C3") {
+    require(info.optString("protocol") == "esp-c3-ota-v2" && info.optString("chip") == "ESP32-C3") {
         "This is not the supported C3 OTA receiver"
     }
     val slot = info.optInt("slot_size", 0)
@@ -175,28 +235,26 @@ private fun otaRequest(context: Context, host: String, token: String, uri: Uri?,
     val sha = FirmwareLibrary.sha256(bytes)
     val library = FirmwareLibrary(context)
     val entry = FirmwareEntry(sha, "OTA image", "ESP32-C3", bytes.size)
+    library.checkAllowed(entry)
     val layout = library.layout(entry) ?: error("Import this image and its layout manifest in Library first")
+    require((0x100000L shl ((bytes[3].toInt() and 255) shr 4)) <= layout.flashBytes) { "Image header exceeds flash size" }
     val offset = info.optInt("slot_offset", -1)
     require(info.optInt("flash_bytes", -1) == layout.flashBytes &&
         info.optString("partition_entries_sha256") == layout.fingerprint && offset in layout.offsets) {
         "Board partition layout or OTA slot does not match firmware instructions"
     }
     FirmwareLibrary.checkRevision(bytes, if (info.has("chip_revision")) info.getInt("chip_revision") else null)
-    val prefix = ("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"firmware\"; filename=\"firmware.bin\"\r\n" +
-        "Content-Type: application/octet-stream\r\n\r\n").toByteArray(Charsets.US_ASCII)
-    val suffix = "\r\n--$BOUNDARY--\r\n".toByteArray(Charsets.US_ASCII)
     val upload = open("/ota")
     return try {
         upload.requestMethod = "POST"
         upload.doOutput = true
-        upload.setRequestProperty("Content-Type", "multipart/form-data; boundary=$BOUNDARY")
+        upload.setRequestProperty("Content-Type", "application/octet-stream")
         upload.setRequestProperty("X-Image-Size", bytes.size.toString())
         upload.setRequestProperty("X-SHA256", sha)
         upload.setRequestProperty("X-Partition-SHA256", layout.fingerprint)
         upload.setRequestProperty("X-Slot-Offset", offset.toString())
-        upload.setFixedLengthStreamingMode(prefix.size + bytes.size + suffix.size)
+        upload.setFixedLengthStreamingMode(bytes.size)
         upload.outputStream.use { out ->
-            out.write(prefix)
             var offset = 0
             while (offset < bytes.size) {
                 val n = minOf(8192, bytes.size - offset)
@@ -204,11 +262,10 @@ private fun otaRequest(context: Context, host: String, token: String, uri: Uri?,
                 offset += n
                 progress(offset.toFloat() / bytes.size)
             }
-            out.write(suffix)
         }
         val code = upload.responseCode
         require(code == 200) { "Board returned HTTP $code" }
-        val response = JSONObject(upload.inputStream.bufferedReader().use { it.readText().take(4096) })
+        val response = JSONObject(upload.inputStream.use { bounded(it, 4096).decodeToString() })
         require(response.optBoolean("ok")) { "Board did not confirm the update" }
         "Update accepted. Board is rebooting."
     } finally { upload.disconnect() }

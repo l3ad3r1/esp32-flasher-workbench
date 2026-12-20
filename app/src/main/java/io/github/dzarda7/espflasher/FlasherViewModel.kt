@@ -94,7 +94,7 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
     // The native flasher is single-threaded: run every flasher call here.
     private val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private var flasher: Flasher? = null
-    private var connectedIds: Pair<Int, Int>? = null // VID, PID of the connected device
+    @Volatile private var connectedId: Int? = null
     private var monitorJob: Job? = null
 
     // Only touched on the worker thread.
@@ -108,13 +108,13 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
         override fun onReceive(context: Context, intent: Intent) {
             refreshDevices()
             val device = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-            val ids = connectedIds
-            if (device == null || ids != device.vendorId to device.productId) return
+            val ids = connectedId
+            if (device == null || ids != device.deviceId) return
             viewModelScope.launch {
                 // A USB-Serial-JTAG can drop off the bus on reset and come back; the bridge
                 // reconnects to it. Only give up on the device if it stays gone.
                 delay(DETACH_GRACE_MS)
-                if (connectedIds == ids && findDriver(ids.first, ids.second) == null) {
+                if (connectedId == ids && findDriver(ids) == null) {
                     monitorJob?.cancel()
                     // On the worker, so it runs after a task that is still failing on the dead port.
                     launch(worker) {
@@ -133,8 +133,8 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private fun findDriver(vendorId: Int, productId: Int) = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
-        .firstOrNull { it.device.vendorId == vendorId && it.device.productId == productId }
+    private fun findDriver(id: Int) = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+        .singleOrNull { it.device.deviceId == id }
 
     // getDeviceList() is a binder call that can block for seconds while devices churn
     // (e.g. a chip with erased flash boot-looping), so keep it off the main thread.
@@ -214,7 +214,7 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
     fun connect(driver: UsbSerialDriver) = runTask {
         disconnectInternal()
         status("Opening ${driver.device.productName ?: "device"}…")
-        val bridge = openBridge(driver.device.vendorId, driver.device.productId)
+        val bridge = openBridge(driver)
         val s = try {
             Flasher(bridge)
         } catch (e: Exception) {
@@ -222,7 +222,7 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
             throw e
         }
         flasher = s
-        connectedIds = driver.device.vendorId to driver.device.productId
+        connectedId = driver.device.deviceId
         _state.update { it.copy(connectedDevice = driver.device.productName ?: driver.device.deviceName) }
 
         val info = try {
@@ -283,16 +283,14 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
         }
         val table = s.readFlash(0x8000, 0x1000, progress)
         val layout = library.layout(entry)
-        if (layout != null) {
-            FirmwareLibrary.checkLayout(layout, table, size, slot)
-        } else {
-            require(FirmwareLibrary.isDiagnostic(entry.id)) { "Import the firmware author's layout manifest first" }
-            FirmwareLibrary.partitionFingerprint(table, size)
-            require(slot in FirmwareLibrary.appPartitions(table, size)) { "Partition table changed; inspect again" }
-        }
+            ?: error("Import the firmware author's layout manifest first")
+        FirmwareLibrary.checkLayout(layout, table, size, slot)
 
+        confirmBoard(s, info)
         val backupFile = saveFullBackup(s, info)
+        confirmBoard(s, info)
 
+        library.checkAllowed(entry)
         status("Writing ${entry.name} to ${slot.label}…")
         s.flash(data, slot.offset, progress)
         status("Reading back image for SHA-256 verification…")
@@ -322,10 +320,18 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
     fun eraseFlash() = runTask {
         val s = flasher ?: error("Not connected")
         ensureBootloader(s)
+        val info = _state.value.chipInfo ?: error("Read board identity first")
+        val security = info.security ?: error("Cannot confirm security state")
+        require(security.none { (name, set) ->
+            set && name in setOf("Secure boot", "Secure download mode", "Flash encryption")
+        }) { "Erase disabled on secured boards" }
+        confirmBoard(s, info)
+        val backupFile = saveFullBackup(s, info)
+        confirmBoard(s, info)
         status("Erasing flash, this can take a minute…")
         val start = SystemClock.elapsedRealtime()
         s.eraseFlash()
-        status("Flash erased in %.1f s".format((SystemClock.elapsedRealtime() - start) / 1000.0))
+        status("Backup saved as ${backupFile.name}. Flash erased in %.1f s".format((SystemClock.elapsedRealtime() - start) / 1000.0))
     }
 
     /** Reads the range set on the Device page and writes it to [uri]. */
@@ -356,6 +362,7 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
     fun burnEfuse(field: EfuseField, value: ByteArray) = runTask {
         val s = flasher ?: error("Not connected")
         ensureBootloader(s)
+        confirmBoard(s, _state.value.chipInfo ?: error("Read board identity first"))
         status("Burning ${field.name}…")
         s.burnEfuse(field, value)
         loadEfuses(s)
@@ -395,31 +402,24 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
     private fun disconnectInternal() {
         flasher?.close()
         flasher = null
-        connectedIds = null
+        connectedId = null
         inBootloader = false
         _state.update { it.copy(connectedDevice = null, chipInfo = null, appSlots = emptyList(), efuses = null, progress = 0f) }
     }
 
-    /**
-     * Opens the current instance of the device with this VID:PID, retrying for a few seconds.
-     * A chip that is boot-looping (e.g. erased flash on USB-Serial-JTAG) re-enumerates every
-     * reset, so the device picked from the list may already be gone; once the port is open,
-     * entering the bootloader stops the loop.
-     */
-    private suspend fun openBridge(vendorId: Int, productId: Int): UsbSerialBridge {
-        val deadline = SystemClock.elapsedRealtime() + 5000
-        while (true) {
-            val driver = findDriver(vendorId, productId)
-            if (driver != null) {
-                if (!requestPermission(driver.device)) error("USB permission denied")
-                try {
-                    return UsbSerialBridge(usbManager, driver) { _, msg -> log(msg) }
-                } catch (e: Exception) {
-                    log("Open failed, retrying: ${e.message}")
-                }
-            }
-            if (SystemClock.elapsedRealtime() > deadline) error("Device disappeared. Hold BOOT and reset the board, then try again")
-            SystemClock.sleep(50)
+    // Re-enumeration changes the USB instance. Never guess which identical board returned.
+    private suspend fun openBridge(selected: UsbSerialDriver): UsbSerialBridge {
+        val wanted = selected.device
+        val driver = findDriver(wanted.deviceId)?.takeIf {
+            it.device.vendorId == wanted.vendorId && it.device.productId == wanted.productId
+        } ?: error("Board disconnected. Refresh and select it again.")
+        require(requestPermission(driver.device) && usbManager.hasPermission(driver.device)) { "USB permission denied" }
+        return UsbSerialBridge(usbManager, driver) { _, msg -> log(msg) }
+    }
+
+    private fun confirmBoard(s: Flasher, info: ChipInfo) {
+        require(s.chip() == info.chip && s.readMac() == info.mac && s.detectFlashSize() == info.flashSize) {
+            "Board identity changed. Reconnect and inspect again."
         }
     }
 

@@ -9,3 +9,12 @@ build/
 .cxx/
 *.apk
 *.aab
+
+*.jks
+*.p12
+*.keystore
+*.pem
+*.key
+*.log
+.pio/
+private_config.h
