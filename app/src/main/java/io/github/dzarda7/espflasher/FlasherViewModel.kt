@@ -59,6 +59,7 @@ data class UiState(
     val devices: List<UsbSerialDriver> = emptyList(),
     val connectedDevice: String? = null,
     val chipInfo: ChipInfo? = null,
+    val appSlots: List<AppPartition> = emptyList(),
     val images: List<FlashImage> = emptyList(),
     val readOffsetText: String = "0x0",
     val readSizeText: String = "",
@@ -86,6 +87,7 @@ val FLASH_BAUD_RATES = listOf(115200, 460800, 921600, 1500000, 2000000)
 const val DEFAULT_FLASH_BAUD = 921600
 
 class FlasherViewModel(app: Application) : AndroidViewModel(app) {
+    val library = FirmwareLibrary(app)
 
     private val usbManager = app.getSystemService(Context.USB_SERVICE) as UsbManager
 
@@ -243,39 +245,78 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
         status("Connected to ${info.chip}")
     }
 
+    // Raw offsets cannot establish compatibility with a firmware's partition layout.
     fun flash() = runTask {
-        val s = flasher ?: error("Not connected")
-        val images = _state.value.images.ifEmpty { error("No binaries selected") }
-        val resolver = getApplication<Application>().contentResolver
-        val loaded = images.map { img ->
-            val data = resolver.openInputStream(img.uri)?.use { it.readBytes() } ?: error("Cannot read ${img.name}")
-            Triple(img.name, parseOffset(img.offsetText), data)
-        }
-        val total = loaded.sumOf { it.third.size }
+        error("Unvalidated raw writes are disabled. Use Firmware Library.")
+    }
 
+    fun inspectAppSlots() = runTask {
+        val s = flasher ?: error("Connect a USB board first")
+        val size = _state.value.chipInfo?.flashSize ?: error("Unknown flash size")
         ensureBootloader(s)
-        val start = SystemClock.elapsedRealtime()
-        var done = 0
-        loaded.forEachIndexed { i, (name, offset, data) ->
-            status("Flashing $name (${i + 1}/${loaded.size}) at 0x%X…".format(offset))
-            s.flash(data, offset) { written, _ ->
-                _state.update { it.copy(progress = (done + written).toFloat() / total) }
-            }
-            done += data.size
-        }
-        val seconds = (SystemClock.elapsedRealtime() - start) / 1000.0
-        status(
-            "Flashed and verified ${loaded.size} file${if (loaded.size == 1) "" else "s"}, ${total / 1024} KB " +
-                "in %.1f s (%.0f kbit/s)".format(seconds, total * 8 / 1000.0 / seconds),
-        )
+        val slots = FirmwareLibrary.appPartitions(s.readFlash(0x8000, 0x1000, progress), size)
+        _state.update { it.copy(appSlots = slots) }
+        status("Found ${slots.size} app partition(s)")
+    }
 
-        if (_state.value.monitorAfterFlash) {
-            launchMonitor(s)
-        } else {
-            s.reset()
-            inBootloader = false
-            log("Target reset")
+    fun flashLibrary(entry: FirmwareEntry, slot: AppPartition) = runTask {
+        val s = flasher ?: error("Connect a USB board first")
+        val info = _state.value.chipInfo ?: error("Unknown chip")
+        val size = info.flashSize ?: error("Unknown flash size")
+        require(size in 0x100000..0x2000000 && size % 4096 == 0) { "Unsupported flash size" }
+        require(info.chip == entry.chip) { "Image is ${entry.chip}; board is ${info.chip}" }
+        val security = info.security ?: error("Cannot confirm flash security state")
+        require(security.none { (name, enabled) ->
+            enabled && (name == "Secure boot" || name == "Secure download mode" || name == "Flash encryption")
+        }) { "Secure or encrypted devices require their own signed update process" }
+        val data = library.read(entry)
+        FirmwareLibrary.checkRevision(data, info.revision)
+        require(data.size <= slot.size) { "Image exceeds app partition" }
+        val sizeCode = (data[3].toInt() and 255) shr 4
+        require(sizeCode in 0..5 && (0x100000L shl sizeCode) <= size) {
+            "Image flash size exceeds the detected flash size"
         }
+        ensureBootloader(s)
+        if (info.chip == "ESP32-C3" || info.chip == "ESP32-S3") {
+            val bootHeader = s.readFlash(0, 32, progress)
+            require(FirmwareLibrary.headerChip(bootHeader) == info.chip) { "Bootloader chip header does not match board" }
+        }
+        val table = s.readFlash(0x8000, 0x1000, progress)
+        val layout = library.layout(entry)
+        if (layout != null) {
+            FirmwareLibrary.checkLayout(layout, table, size, slot)
+        } else {
+            require(FirmwareLibrary.isDiagnostic(entry.id)) { "Import the firmware author's layout manifest first" }
+            FirmwareLibrary.partitionFingerprint(table, size)
+            require(slot in FirmwareLibrary.appPartitions(table, size)) { "Partition table changed; inspect again" }
+        }
+
+        val backupFile = saveFullBackup(s, info)
+
+        status("Writing ${entry.name} to ${slot.label}…")
+        s.flash(data, slot.offset, progress)
+        status("Reading back image for SHA-256 verification…")
+        val readback = s.readFlash(slot.offset, data.size, progress)
+        require(FirmwareLibrary.sha256(readback) == entry.id) {
+            "Readback mismatch. Board remains in bootloader; backup: ${backupFile.name}"
+        }
+        status("Verified SHA-256. Backup: ${backupFile.name}. Boot selection unchanged.")
+        // Leave the device in the bootloader. The selected slot may not be the active boot slot.
+        _state.update { it.copy(progress = 1f) }
+    }
+
+    private fun saveFullBackup(s: Flasher, info: ChipInfo): java.io.File {
+        val size = info.flashSize ?: error("Unknown flash size")
+        require(size in 0x100000..0x2000000 && size % 4096 == 0) { "Unsupported flash size" }
+        status("Backing up entire flash before writing…")
+        val backup = s.readFlash(0, size, progress)
+        val file = java.io.File(library.backups, "${info.mac.replace(":", "")}_${System.currentTimeMillis()}.bin")
+        val hash = FirmwareLibrary.sha256(backup)
+        FirmwareLibrary.writeAtomic(file, backup)
+        require(FirmwareLibrary.sha256(file.readBytes()) == hash) { "Backup verification failed" }
+        FirmwareLibrary.writeAtomic(java.io.File(file.path + ".sha256"), hash.toByteArray())
+        log("Backup saved: ${file.name} SHA-256 $hash")
+        return file
     }
 
     fun eraseFlash() = runTask {
@@ -356,7 +397,7 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
         flasher = null
         connectedIds = null
         inBootloader = false
-        _state.update { it.copy(connectedDevice = null, chipInfo = null, efuses = null, progress = 0f) }
+        _state.update { it.copy(connectedDevice = null, chipInfo = null, appSlots = emptyList(), efuses = null, progress = 0f) }
     }
 
     /**
@@ -525,7 +566,9 @@ class FlasherViewModel(app: Application) : AndroidViewModel(app) {
 
         fun parseOffset(text: String): Int {
             val t = text.trim().lowercase()
-            return if (t.startsWith("0x")) t.substring(2).toLong(16).toInt() else t.toLong().toInt()
+            val value = if (t.startsWith("0x")) t.substring(2).toLong(16) else t.toLong()
+            require(value in 0..Int.MAX_VALUE.toLong()) { "Invalid offset or size" }
+            return value.toInt()
         }
     }
 }

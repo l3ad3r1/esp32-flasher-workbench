@@ -1,70 +1,26 @@
-<div align="center">
+# ESP32 Flasher Workbench
 
-<img src="docs/icon.png" width="112" alt="ESP Flasher icon">
+Android app for USB flashing, serial monitoring and firmware inspection of ESP boards. This workbench extends [ESP Flasher by Jaroslav Burian](https://github.com/Dzarda7/esp-flasher-android).
 
-# ESP Flasher
+## Build
 
-**Flash, monitor and inspect ESP32 boards from your Android phone.**<br>
-Just a USB-OTG cable, no computer needed.
-
-[![Build](https://github.com/Dzarda7/esp-flasher-android/actions/workflows/build.yml/badge.svg)](https://github.com/Dzarda7/esp-flasher-android/actions/workflows/build.yml)
-[![Release](https://img.shields.io/github/v/release/Dzarda7/esp-flasher-android?include_prereleases&sort=semver)](https://github.com/Dzarda7/esp-flasher-android/releases/latest)
-[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](#supported-hardware)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-
-</div>
-
-<table>
-  <tr>
-    <td align="center"><img src="docs/screenshots/flash.png" alt="Flash"><br><b>Flash</b></td>
-    <td align="center"><img src="docs/screenshots/monitor.png" alt="Monitor"><br><b>Monitor</b></td>
-    <td align="center"><img src="docs/screenshots/device.png" alt="Device"><br><b>Device</b></td>
-    <td align="center"><img src="docs/screenshots/efuse.png" alt="eFuse"><br><b>eFuse</b></td>
-  </tr>
-</table>
-
-## Features
-
-- ⚡ **Flash** one or more binaries at once. Offsets are filled in from ESP-IDF file names,
-  speed goes up to 2 Mbaud and every write is verified.
-- 📟 **Monitor** the serial output with ESP-IDF log colors, reset the board or send input.
-- 🔍 **Inspect** the chip: revision, flash size, MAC and security state. Read flash to a file
-  or erase it.
-- 🔒 **eFuses**: browse and search every field, and burn single fields behind a confirmation.
-
-Powered by [esp-serial-flasher](https://github.com/espressif/esp-serial-flasher), Espressif's
-C library for flashing their chips from any host.
-
-## Getting started
-
-1. Download the APK from the [latest release](https://github.com/Dzarda7/esp-flasher-android/releases/latest)
-   and install it.
-2. Plug the board into your phone with a USB-OTG cable or adapter.
-3. Open ESP Flasher and tap **Connect**. The board resets into download mode by itself.
-4. Add your binaries and tap **Flash**. The monitor starts right after.
-
-## Supported hardware
-
-| | |
-|---|---|
-| **Chips** | ESP32, ESP32-S2, S3, C2, C3, C5, C6, C61, H2, P4, ESP8266 and newer |
-| **Connection** | Built-in USB, or a USB-UART bridge (CP210x, CH34x, FTDI) |
-| **Phone** | Android 8.0 or newer with USB OTG |
-
-## Building
+Install JDK 17 or newer, Android SDK 37, the Android NDK and CMake versions specified in the project. Clone with submodules.
 
 ```sh
-git clone --recursive https://github.com/Dzarda7/esp-flasher-android.git
+git clone --recursive https://github.com/l3ad3r1/esp32-flasher-workbench.git
+cd esp32-flasher-workbench
+./gradlew :app:assembleDebug :app:testDebugUnitTest
 ```
 
-Open the folder in Android Studio and press **Run**. To work against your own checkout of
-esp-serial-flasher, set `espSerialFlasherDir` in `gradle.properties`.
+On Windows use `gradlew.bat`. The debug APK is in `app/build/outputs/apk/debug/`.
 
-Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (run
-`pre-commit install` once). A release is `cz bump && git push --follow-tags`; CI then
-publishes the signed APK.
+## Firmware library
 
-## License
+See [catalog](FIRMWARE-CATALOG.md), [safety](FIRMWARE-SAFETY.md) and [provenance](THIRD-PARTY-CATALOG.md). Check the exact board and flash layout before writing. USB flashing requires an Android device with USB host support. The C3 Wi-Fi OTA example is in `examples/C3OtaReceiver`.
 
-[MIT](LICENSE). esp-serial-flasher is Apache-2.0,
-[usb-serial-for-android](https://github.com/mik3y/usb-serial-for-android) is MIT.
+## Credits and licenses
+
+- [ESP Flasher](https://github.com/Dzarda7/esp-flasher-android) by Jaroslav Burian, MIT. Original copyright and license are retained in [LICENSE](LICENSE).
+- [Espressif esp-serial-flasher](https://github.com/espressif/esp-serial-flasher), Apache-2.0, included as a pinned submodule.
+- [usb-serial-for-android](https://github.com/mik3y/usb-serial-for-android), MIT.
+- Firmware catalog projects retain their respective licenses and attribution.

@@ -69,6 +69,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,7 +100,21 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme(colorScheme = colors) {
                 Surface(Modifier.fillMaxSize()) {
-                    FlasherScreen(vm)
+                    var section by rememberSaveable { mutableStateOf(0) }
+                    var otaBusy by remember { mutableStateOf(false) }
+                    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                        PrimaryTabRow(selectedTabIndex = section) {
+                            listOf("USB", "Library", "Wi-Fi OTA").forEachIndexed { index, title ->
+                                Tab(selected = section == index, enabled = !otaBusy,
+                                    onClick = { section = index }, text = { Text(title) })
+                            }
+                        }
+                        when (section) {
+                            1 -> FirmwareLibraryScreen(vm)
+                            2 -> WifiOtaScreen { otaBusy = it }
+                            else -> FlasherScreen(vm)
+                        }
+                    }
                 }
             }
         }
@@ -286,13 +301,7 @@ private fun ColumnScope.FlashPage(state: UiState, vm: FlasherViewModel) {
         Text("Monitor after flash", Modifier.weight(1f))
         BaudRatePicker(state.baudRate, enabled = !state.busy, onSelect = vm::setBaudRate)
     }
-    Button(
-        onClick = vm::flash,
-        enabled = !state.busy && state.chipInfo != null && state.images.isNotEmpty(),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text(if (state.images.size > 1) "Flash ${state.images.size} files" else "Flash")
-    }
+    Text("Raw writes are disabled because arbitrary offsets can replace the bootloader or partition table. Use Firmware Library for validated app writes.")
     Progress(state)
     StatusAndLog(state, vm)
 }
