@@ -24,3 +24,7 @@ See [catalog](FIRMWARE-CATALOG.md), [safety](FIRMWARE-SAFETY.md) and [provenance
 - [Espressif esp-serial-flasher](https://github.com/espressif/esp-serial-flasher), Apache-2.0, included as a pinned submodule.
 - [usb-serial-for-android](https://github.com/mik3y/usb-serial-for-android), MIT.
 - Firmware catalog projects retain their respective licenses and attribution.
+
+## Community firmware
+
+Browse the Community section in the firmware library. Submit a release or follow the build guide at [ESP32 Community Firmware](https://github.com/l3ad3r1/esp32-community-firmware). Entries appear after maintainer review.

@@ -204,8 +204,12 @@ fun FirmwareLibraryScreen(vm: FlasherViewModel) {
         }
         }
         if (sourceFilter != "Downloadable") {
-            val uriHandler = LocalUriHandler.current
-
+            CommunityPanel { item, data ->
+                val entry = withContext(Dispatchers.IO) { library.addCommunity(item, data) }
+                entries = withContext(Dispatchers.IO) { library.list() }
+                selected = entry
+                message = "Downloaded and verified ${entry.name}"
+            }
         }
     }
     if (confirm && selected != null && slot != null) AlertDialog(

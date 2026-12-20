@@ -55,6 +55,18 @@ class FirmwareLibrary(private val context: Context) {
         return save(bytes, name)
     }
 
+    fun addCommunity(item: CommunityItem, bytes: ByteArray): FirmwareEntry {
+        require(sha256(bytes) == item.imageHash && imageChip(bytes) == item.chip)
+        val layout = parseLayout(item.layout, item.imageHash)
+        val builtIn = catalogLayouts[item.imageHash]
+        require(item.imageHash !in retiredCatalogIds && !isDiagnostic(item.imageHash) && (builtIn == null || builtIn == layout)) {
+            "Catalog layout conflicts with a built-in image"
+        }
+        val entry = addVerified(bytes, "${item.name} ${item.version}", item.imageHash)
+        if (builtIn == null) writeAtomic(File(layouts, "${entry.id}.json"), item.layout.toString().toByteArray())
+        return entry
+    }
+
     private fun save(bytes: ByteArray, name: String): FirmwareEntry {
         val chip = imageChip(bytes)
         require(chip in setOf("ESP32-C3", "ESP32-S3")) { "This library accepts C3 and S3 images only" }
