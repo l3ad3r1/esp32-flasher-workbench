@@ -25,7 +25,7 @@ private val releaseHosts = setOf("github.com", "release-assets.githubusercontent
 data class CommunityItem(val name: String, val version: String, val creator: String,
     val description: String, val repository: String, val documentation: String, val license: String,
     val board: String, val chip: String, val imageUrl: String, val imageHash: String, val partitionUrl: String,
-    val layout: JSONObject, val requirements: List<String>)
+    val layout: JSONObject, val requirements: List<String>, val hardwareTestUrl: String?, val publisherReviewUrl: String?)
 
 private fun fetchBytes(address: String, hosts: Set<String>, limit: Int): ByteArray {
     var url = URL(address)
@@ -64,6 +64,10 @@ private fun parseCommunity(raw: ByteArray): List<CommunityItem> {
     val list = root.getJSONArray("firmware")
     require(list.length() <= 1000)
     val hash = Regex("[0-9a-f]{64}")
+    fun evidence(review: JSONObject?, key: String): String? = review?.optString(key)?.takeIf {
+        runCatching { URL(it).let { url -> url.protocol == "https" && url.host == "github.com" && url.userInfo == null } }
+            .getOrDefault(false)
+    }
     return (0 until list.length()).map { i ->
         val o = list.getJSONObject(i)
         val repo = o.getString("repository")
@@ -94,7 +98,9 @@ private fun parseCommunity(raw: ByteArray): List<CommunityItem> {
             o.getString("description"), repo, docs, o.getString("license"), o.getString("board"),
             chip, imageUrl, imageHash, partitionUrl, JSONObject().put("image_sha256", imageHash)
                 .put("partition_entries_sha256", fingerprint).put("flash_bytes", size)
-                .put("allowed_offsets", offsets), (0 until req.length()).map { req.getString(it) })
+                .put("allowed_offsets", offsets), (0 until req.length()).map { req.getString(it) },
+            evidence(o.optJSONObject("review"), "hardware_test_url"),
+            evidence(o.optJSONObject("review"), "publisher_verification_url"))
     }
 }
 
@@ -125,7 +131,8 @@ fun CommunityPanel(onInstall: (suspend (CommunityItem, ByteArray) -> Unit)? = nu
             message = ""
             try {
                 items = withContext(Dispatchers.IO) {
-                    parseCommunity(fetchBytes(INDEX, setOf("raw.githubusercontent.com"), 1024 * 1024))
+                    parseCommunity(fetchBytes(INDEX + "?t=" + System.currentTimeMillis() / 600000,
+                        setOf("raw.githubusercontent.com"), 1024 * 1024))
                 }
                 if (items.isEmpty()) message = "No community releases published yet."
             } catch (e: Exception) { message = "Catalog unavailable: ${e.message}" }
@@ -165,6 +172,12 @@ fun CommunityPanel(onInstall: (suspend (CommunityItem, ByteArray) -> Unit)? = nu
                     Text("${item.board} · ${item.chip} · ${item.layout.getInt("flash_bytes") / 1048576} MB")
                     Text(item.description)
                     Text("By ${item.creator} · ${item.license}")
+                    item.hardwareTestUrl?.let { url ->
+                        TextButton(onClick = { runCatching { uri.openUri(url) } }) { Text("Hardware test documented") }
+                    }
+                    item.publisherReviewUrl?.let { url ->
+                        TextButton(onClick = { runCatching { uri.openUri(url) } }) { Text("Publisher identity reviewed") }
+                    }
                     if (item.requirements.isNotEmpty()) Text("Requirements: " + item.requirements.joinToString())
                     TextButton(onClick = { runCatching { uri.openUri(item.repository) } }) { Text("Source") }
                     TextButton(onClick = { runCatching { uri.openUri(item.documentation) } }) { Text("Installation guide") }
